@@ -1,14 +1,18 @@
 import html
 import os
 
+import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
 from pydantic import ValidationError
 
 from src.inference import (
+    compute_exploratory_stats,
     ensure_runtime_artifacts,
+    explain_instance_contributions,
     load_and_prepare_preprocessor,
     load_model_json,
+    predict_calibrated_proba,
     preprocess_input,
 )
 from src.schemas import CustomerProfile
@@ -17,10 +21,98 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_PATH = os.path.join(BASE_DIR, "data", "telco_customer_churn.csv")
 MODEL_JSON_PATH = os.path.join(BASE_DIR, "models", "lr_model.json")
 
+PRESETS = {
+    "Custom Profile": {
+        "gender": "Male",
+        "SeniorCitizen": 0,
+        "Partner": "Yes",
+        "Dependents": "No",
+        "tenure": 12,
+        "Contract": "Month-to-month",
+        "PaperlessBilling": "Yes",
+        "PaymentMethod": "Electronic check",
+        "MonthlyCharges": 70.0,
+        "PhoneService": "Yes",
+        "MultipleLines": "No",
+        "InternetService": "Fiber optic",
+        "OnlineSecurity": "No",
+        "OnlineBackup": "No",
+        "DeviceProtection": "No",
+        "TechSupport": "No",
+        "StreamingTV": "No",
+        "StreamingMovies": "No",
+    },
+    "High Risk: New Fiber Month-to-Month": {
+        "gender": "Female",
+        "SeniorCitizen": 1,
+        "Partner": "No",
+        "Dependents": "No",
+        "tenure": 2,
+        "Contract": "Month-to-month",
+        "PaperlessBilling": "Yes",
+        "PaymentMethod": "Electronic check",
+        "MonthlyCharges": 94.5,
+        "PhoneService": "Yes",
+        "MultipleLines": "Yes",
+        "InternetService": "Fiber optic",
+        "OnlineSecurity": "No",
+        "OnlineBackup": "No",
+        "DeviceProtection": "No",
+        "TechSupport": "No",
+        "StreamingTV": "Yes",
+        "StreamingMovies": "Yes",
+    },
+    "Watch List: 1-Yr DSL Electronic Check": {
+        "gender": "Male",
+        "SeniorCitizen": 0,
+        "Partner": "No",
+        "Dependents": "No",
+        "tenure": 18,
+        "Contract": "One year",
+        "PaperlessBilling": "Yes",
+        "PaymentMethod": "Electronic check",
+        "MonthlyCharges": 58.0,
+        "PhoneService": "Yes",
+        "MultipleLines": "No",
+        "InternetService": "DSL",
+        "OnlineSecurity": "Yes",
+        "OnlineBackup": "No",
+        "DeviceProtection": "No",
+        "TechSupport": "No",
+        "StreamingTV": "No",
+        "StreamingMovies": "No",
+    },
+    "Stable: 4-Yr Two-Year Contract": {
+        "gender": "Female",
+        "SeniorCitizen": 0,
+        "Partner": "Yes",
+        "Dependents": "Yes",
+        "tenure": 54,
+        "Contract": "Two year",
+        "PaperlessBilling": "No",
+        "PaymentMethod": "Bank transfer (automatic)",
+        "MonthlyCharges": 64.0,
+        "PhoneService": "Yes",
+        "MultipleLines": "Yes",
+        "InternetService": "DSL",
+        "OnlineSecurity": "Yes",
+        "OnlineBackup": "Yes",
+        "DeviceProtection": "Yes",
+        "TechSupport": "Yes",
+        "StreamingTV": "No",
+        "StreamingMovies": "No",
+    },
+}
+
 
 @st.cache_data
 def _cached_preprocessor(data_path: str):
     return load_and_prepare_preprocessor(data_path)
+
+
+@st.cache_data
+def _cached_exploratory_stats(data_path: str):
+    return compute_exploratory_stats(data_path)
 
 
 @st.cache_resource
@@ -29,12 +121,27 @@ def _cached_model(model_path: str):
 
 
 def classify_risk(prob_churn: float) -> tuple[str, str]:
-    """Return CSS class and human-readable risk label for a churn probability."""
+    """Return CSS class and human-readable risk label for a churn score."""
     if prob_churn > 0.6:
         return "risk-high", "HIGH RISK"
     if prob_churn > 0.4:
         return "risk-medium", "MEDIUM RISK"
     return "risk-low", "LOW RISK"
+
+
+def _render_driver_chart(contrib_df: pd.DataFrame):
+    """Render top cohort-centered log-odds drivers as a compact diverging bar chart."""
+    top = contrib_df.head(8).iloc[::-1]
+    fig, ax = plt.subplots(figsize=(5.5, 3.2))
+    bar_colors = ["#b91c1c" if v > 0 else "#1d4ed8" for v in top["contribution"]]
+    ax.barh(top["feature"], top["contribution"], color=bar_colors)
+    ax.axvline(0.0, color="#6b7280", linewidth=1)
+    ax.set_xlabel("Log-Odds Shift vs. Cohort Mean (+ Risk / - Protective)")
+    ax.set_title("Top Customer Feature Contributions")
+    ax.spines["top"].set_visible(False)
+    ax.spines["right"].set_visible(False)
+    fig.tight_layout()
+    return fig
 
 
 def main():
@@ -43,26 +150,50 @@ def main():
         page_title="Customer Churn Prediction",
         page_icon="📉",
         layout="wide",
-        initial_sidebar_state="expanded",
     )
 
     st.markdown(
         """
         <style>
             .metric-card {
-                background-color: #f8f9fa;
-                border: 1px solid #e9ecef;
-                border-radius: 0.5rem;
-                padding: 1rem;
-                box-shadow: 0 1px 3px rgba(0,0,0,0.12);
+                background-color: var(--secondary-background-color, #f8fafc);
+                color: var(--text-color, #0f172a);
+                border: 1px solid rgba(128, 128, 128, 0.25);
+                border-radius: 0.625rem;
+                padding: 1.15rem 1.25rem;
+                margin-bottom: 0.75rem;
             }
-            .risk-high { color: #dc3545; font-weight: bold; }
-            .risk-medium { color: #fd7e14; font-weight: bold; }
-            .risk-low { color: #28a745; font-weight: bold; }
-
-            [data-theme="dark"] .metric-card {
-                background-color: #1e1e1e;
-                border-color: #333;
+            .metric-kicker {
+                font-size: 0.82rem;
+                text-transform: uppercase;
+                letter-spacing: 0.04em;
+                opacity: 0.8;
+                margin: 0 0 0.25rem 0;
+            }
+            .metric-value {
+                font-size: 2.35rem;
+                font-weight: 700;
+                font-variant-numeric: tabular-nums;
+                line-height: 1.15;
+                margin: 0.15rem 0 0.5rem 0;
+            }
+            .risk-pill {
+                display: inline-block;
+                padding: 0.22rem 0.65rem;
+                border-radius: 9999px;
+                font-size: 0.78rem;
+                font-weight: 700;
+                letter-spacing: 0.03em;
+                color: #ffffff;
+            }
+            .risk-high { background-color: #b91c1c; }
+            .risk-medium { background-color: #b45309; }
+            .risk-low { background-color: #15803d; }
+            .metric-sub {
+                font-size: 0.88rem;
+                font-variant-numeric: tabular-nums;
+                margin: 0.6rem 0 0 0;
+                opacity: 0.9;
             }
         </style>
         """,
@@ -103,69 +234,234 @@ def main():
         return
 
     st.title("📉 Customer Churn Prediction")
-    st.markdown(
-        "Identify at-risk customers using the class-weighted Logistic Regression model."
+    st.caption(
+        "Balanced Logistic Regression (79.1% recall) paired with Platt probability calibration, cohort-centered feature attribution, and retention ROI decisioning."
     )
 
     tab1, tab2, tab3 = st.tabs(
-        ["🔮 Predict Individual Churn", "📊 Model Comparison", "📈 Data Explorer"]
+        [
+            "🔮 Predict Individual Churn",
+            "📊 Model Comparison & Calibration",
+            "📈 Statistical Data Explorer",
+        ]
     )
 
     with tab1:
-        st.markdown("### Customer Profile Input")
+        preset_name = st.selectbox(
+            "Quick Customer Preset",
+            list(PRESETS.keys()),
+            help="Load a representative customer profile or customize every field below.",
+        )
+        preset = PRESETS[preset_name]
+        key_prefix = preset_name.replace(" ", "_")
 
-        with st.sidebar:
-            st.header("Customer Details")
-            st.write("Adjust the parameters below to predict churn probability.")
+        col_inputs, col_results = st.columns([1.05, 1.35], gap="large")
 
-            st.subheader("Demographics")
-            gender = st.selectbox("Gender", ["Male", "Female"])
-            senior = st.selectbox("Senior Citizen", [0, 1])
-            partner = st.selectbox("Partner", ["Yes", "No"])
-            dependents = st.selectbox("Dependents", ["Yes", "No"])
+        with col_inputs:
+            st.markdown("### Customer Profile")
 
-            st.subheader("Account Information")
-            tenure = st.slider("Tenure (Months)", 0, 72, 12)
-            contract = st.selectbox(
-                "Contract Type", ["Month-to-month", "One year", "Two year"]
-            )
-            paperless = st.selectbox("Paperless Billing", ["Yes", "No"])
-            payment = st.selectbox(
-                "Payment Method",
-                [
-                    "Electronic check",
-                    "Mailed check",
-                    "Bank transfer (automatic)",
-                    "Credit card (automatic)",
-                ],
-            )
-            monthly_charges = st.number_input("Monthly Charges ($)", 18.0, 120.0, 50.0)
-            total_charges = float(tenure * monthly_charges)
+            with st.expander("Account & Billing", expanded=True):
+                c1, c2 = st.columns(2)
+                with c1:
+                    tenure = st.slider(
+                        "Tenure (Months)",
+                        0,
+                        72,
+                        int(preset["tenure"]),
+                        key=f"{key_prefix}_tenure",
+                        help="Months the customer has stayed with the carrier.",
+                    )
+                    contract_opts = ["Month-to-month", "One year", "Two year"]
+                    contract = st.selectbox(
+                        "Contract Type",
+                        contract_opts,
+                        index=contract_opts.index(preset["Contract"]),
+                        key=f"{key_prefix}_contract",
+                    )
+                    paperless_opts = ["Yes", "No"]
+                    paperless = st.selectbox(
+                        "Paperless Billing",
+                        paperless_opts,
+                        index=paperless_opts.index(preset["PaperlessBilling"]),
+                        key=f"{key_prefix}_paperless",
+                    )
+                with c2:
+                    monthly_charges = st.number_input(
+                        "Monthly Charges ($)",
+                        18.0,
+                        120.0,
+                        float(preset["MonthlyCharges"]),
+                        key=f"{key_prefix}_monthly",
+                    )
+                    payment_opts = [
+                        "Electronic check",
+                        "Mailed check",
+                        "Bank transfer (automatic)",
+                        "Credit card (automatic)",
+                    ]
+                    payment = st.selectbox(
+                        "Payment Method",
+                        payment_opts,
+                        index=payment_opts.index(preset["PaymentMethod"]),
+                        key=f"{key_prefix}_payment",
+                    )
+                    default_total = float(tenure * monthly_charges)
+                    custom_total = st.checkbox(
+                        "Override Total Charges",
+                        value=False,
+                        key=f"{key_prefix}_override_total",
+                    )
+                    if custom_total:
+                        total_charges = st.number_input(
+                            "Total Charges ($)",
+                            0.0,
+                            120000.0,
+                            default_total,
+                            key=f"{key_prefix}_total",
+                        )
+                    else:
+                        total_charges = default_total
+                        st.caption(f"Estimated Total Charges: ${total_charges:,.2f}")
 
-            st.subheader("Services")
-            phoneservice = st.selectbox("Phone Service", ["Yes", "No"])
-            multiplelines = st.selectbox(
-                "Multiple Lines", ["Yes", "No", "No phone service"]
-            )
-            internet = st.selectbox("Internet Service", ["Fiber optic", "DSL", "No"])
-            onlinesecurity = st.selectbox(
-                "Online Security", ["Yes", "No", "No internet service"]
-            )
-            onlinebackup = st.selectbox(
-                "Online Backup", ["Yes", "No", "No internet service"]
-            )
-            deviceprotection = st.selectbox(
-                "Device Protection", ["Yes", "No", "No internet service"]
-            )
-            techsupport = st.selectbox(
-                "Tech Support", ["Yes", "No", "No internet service"]
-            )
-            streamingtv = st.selectbox(
-                "Streaming TV", ["Yes", "No", "No internet service"]
-            )
-            streamingmovies = st.selectbox(
-                "Streaming Movies", ["Yes", "No", "No internet service"]
-            )
+            with st.expander("Services", expanded=True):
+                s1, s2 = st.columns(2)
+                with s1:
+                    phone_opts = ["Yes", "No"]
+                    phoneservice = st.selectbox(
+                        "Phone Service",
+                        phone_opts,
+                        index=phone_opts.index(preset["PhoneService"]),
+                        key=f"{key_prefix}_phone",
+                    )
+                    if phoneservice == "No":
+                        multiplelines = "No phone service"
+                        st.caption("Multiple Lines: No phone service")
+                    else:
+                        ml_opts = ["Yes", "No"]
+                        ml_default = (
+                            preset["MultipleLines"]
+                            if preset["MultipleLines"] in ml_opts
+                            else "No"
+                        )
+                        multiplelines = st.selectbox(
+                            "Multiple Lines",
+                            ml_opts,
+                            index=ml_opts.index(ml_default),
+                            key=f"{key_prefix}_ml",
+                        )
+
+                    inet_opts = ["Fiber optic", "DSL", "No"]
+                    internet = st.selectbox(
+                        "Internet Service",
+                        inet_opts,
+                        index=inet_opts.index(preset["InternetService"]),
+                        key=f"{key_prefix}_inet",
+                    )
+
+                with s2:
+                    if internet == "No":
+                        onlinesecurity = "No internet service"
+                        onlinebackup = "No internet service"
+                        deviceprotection = "No internet service"
+                        techsupport = "No internet service"
+                        streamingtv = "No internet service"
+                        streamingmovies = "No internet service"
+                        st.caption("Internet add-ons set to No internet service.")
+                    else:
+                        addon_opts = ["Yes", "No"]
+                        onlinesecurity = st.selectbox(
+                            "Online Security",
+                            addon_opts,
+                            index=addon_opts.index(
+                                preset["OnlineSecurity"]
+                                if preset["OnlineSecurity"] in addon_opts
+                                else "No"
+                            ),
+                            key=f"{key_prefix}_sec",
+                        )
+                        onlinebackup = st.selectbox(
+                            "Online Backup",
+                            addon_opts,
+                            index=addon_opts.index(
+                                preset["OnlineBackup"]
+                                if preset["OnlineBackup"] in addon_opts
+                                else "No"
+                            ),
+                            key=f"{key_prefix}_bkp",
+                        )
+                        deviceprotection = st.selectbox(
+                            "Device Protection",
+                            addon_opts,
+                            index=addon_opts.index(
+                                preset["DeviceProtection"]
+                                if preset["DeviceProtection"] in addon_opts
+                                else "No"
+                            ),
+                            key=f"{key_prefix}_dev",
+                        )
+                        techsupport = st.selectbox(
+                            "Tech Support",
+                            addon_opts,
+                            index=addon_opts.index(
+                                preset["TechSupport"]
+                                if preset["TechSupport"] in addon_opts
+                                else "No"
+                            ),
+                            key=f"{key_prefix}_tech",
+                        )
+                        streamingtv = st.selectbox(
+                            "Streaming TV",
+                            addon_opts,
+                            index=addon_opts.index(
+                                preset["StreamingTV"]
+                                if preset["StreamingTV"] in addon_opts
+                                else "No"
+                            ),
+                            key=f"{key_prefix}_tv",
+                        )
+                        streamingmovies = st.selectbox(
+                            "Streaming Movies",
+                            addon_opts,
+                            index=addon_opts.index(
+                                preset["StreamingMovies"]
+                                if preset["StreamingMovies"] in addon_opts
+                                else "No"
+                            ),
+                            key=f"{key_prefix}_mov",
+                        )
+
+            with st.expander("Demographics", expanded=False):
+                d1, d2 = st.columns(2)
+                with d1:
+                    gender_opts = ["Male", "Female"]
+                    gender = st.selectbox(
+                        "Gender",
+                        gender_opts,
+                        index=gender_opts.index(preset["gender"]),
+                        key=f"{key_prefix}_gender",
+                    )
+                    senior_opts = [0, 1]
+                    senior = st.selectbox(
+                        "Senior Citizen",
+                        senior_opts,
+                        index=senior_opts.index(int(preset["SeniorCitizen"])),
+                        key=f"{key_prefix}_senior",
+                    )
+                with d2:
+                    partner_opts = ["Yes", "No"]
+                    partner = st.selectbox(
+                        "Partner",
+                        partner_opts,
+                        index=partner_opts.index(preset["Partner"]),
+                        key=f"{key_prefix}_partner",
+                    )
+                    dep_opts = ["Yes", "No"]
+                    dependents = st.selectbox(
+                        "Dependents",
+                        dep_opts,
+                        index=dep_opts.index(preset["Dependents"]),
+                        key=f"{key_prefix}_dep",
+                    )
 
         raw_input = {
             "gender": gender,
@@ -201,56 +497,72 @@ def main():
             input_df, scaler, cat_cols, num_cols, expected_cols, template_X
         )
 
-        prob_churn = float(model.predict_proba(X_processed)[0][1])
+        prob_balanced = float(model.predict_proba(X_processed)[0][1])
+        prob_calibrated = predict_calibrated_proba(model, X_processed)
 
-        st.markdown("### Risk Assessment")
-        col1, col2 = st.columns([1, 2])
-
-        with col1:
-            risk_class, risk_label = classify_risk(prob_churn)
+        with col_results:
+            st.markdown("### Risk Assessment & Retention Decision")
+            risk_class, risk_label = classify_risk(prob_balanced)
             safe_risk_class = html.escape(risk_class, quote=True)
             safe_risk_label = html.escape(risk_label)
-            safe_prob = html.escape(f"{prob_churn:.1%}")
+            safe_cal_prob = html.escape(f"{prob_calibrated:.1%}")
+            safe_bal_prob = html.escape(f"{prob_balanced:.1%}")
 
             st.markdown(
                 f"""
-                <div class="metric-card">
-                    <h4>Churn Probability</h4>
-                    <h1 class="{safe_risk_class}">{safe_prob}</h1>
-                    <p>Assessment: <b>{safe_risk_label}</b></p>
+                <div class="metric-card" role="status" aria-live="polite">
+                    <p class="metric-kicker">Calibrated Churn Probability (Platt-Scaled)</p>
+                    <div class="metric-value">{safe_cal_prob}</div>
+                    <span class="risk-pill {safe_risk_class}">{safe_risk_label}</span>
+                    <p class="metric-sub">
+                        Balanced Recall Score: <b>{safe_bal_prob}</b> &middot; Cohort Base Rate: <b>26.6%</b>
+                    </p>
                 </div>
                 """,
                 unsafe_allow_html=True,
             )
 
-        with col2:
-            st.markdown("#### Recommended Retention Actions")
-            if prob_churn > 0.6:
+            with st.expander("Retention Economics Settings", expanded=False):
+                e1, e2, e3 = st.columns(3)
+                with e1:
+                    ltv = st.number_input("Saved LTV ($)", 100.0, 5000.0, 780.0, step=20.0)
+                with e2:
+                    outreach_cost = st.number_input("Outreach Cost ($)", 5.0, 500.0, 50.0, step=5.0)
+                with e3:
+                    save_rate = st.slider("Save Rate (%)", 10, 80, 35) / 100.0
+
+            expected_net_value = (prob_calibrated * save_rate * float(ltv)) - float(outreach_cost)
+            decision_label = "Target for Retention" if expected_net_value > 0 else "Monitor Only"
+            k1, k2 = st.columns(2)
+            with k1:
+                st.metric("Expected Net Value", f"${expected_net_value:+,.2f}")
+            with k2:
+                st.metric("Campaign Decision", decision_label)
+
+            if prob_balanced > 0.6:
                 st.error(
-                    "**Immediate Action Required:** High likelihood of cancellation. Consider deploying a targeted retention discount or proactive outreach call."
+                    "**Immediate Action:** Elevated churn risk. Prioritize proactive outreach or contract-upgrade incentive."
                 )
-            elif prob_churn > 0.4:
+            elif prob_balanced > 0.4:
                 st.warning(
-                    "**Watch List:** Moderate churn risk. Enroll this account in standard engagement campaigns and monitor service usage."
+                    "**Watch List:** Above-baseline churn signal. Include in standard retention engagement."
                 )
             else:
                 st.success(
-                    "**Stable:** Low churn risk. Focus on account expansion and service upgrades rather than retention discounts."
+                    "**Stable:** Low churn signal. Focus on service expansion rather than discount incentives."
                 )
 
             if hasattr(model, "coef_"):
-                coefs = pd.Series(model.coef_[0], index=expected_cols)
-                user_impact = coefs * X_processed.iloc[0]
-                top_factors = user_impact.sort_values(ascending=False).head(3)
-                st.write("**Top Factors Increasing Risk for this Customer:**")
-                for feature, impact in top_factors.items():
-                    if impact > 0:
-                        st.write(f"- 🔴 **{feature}**")
+                contrib_df = explain_instance_contributions(model, X_processed, expected_cols)
+                st.markdown("#### Cohort-Centered Log-Odds Drivers")
+                fig = _render_driver_chart(contrib_df)
+                st.pyplot(fig)
+                plt.close(fig)
 
     with tab2:
-        st.markdown("### 📊 Model Comparison & Architecture")
+        st.markdown("### 📊 Model Comparison & Calibration")
         st.write(
-            "This dashboard uses the **Class-Weighted Logistic Regression** model selected over the Baseline Random Forest to prioritize recall on churning accounts."
+            "Balanced Logistic Regression maximizes recall (79.1%) on churning accounts, while post-hoc Platt sigmoid scaling calibrates its probability outputs back to the true 26.6% cohort prevalence."
         )
         st.markdown(
             """
@@ -284,8 +596,12 @@ def main():
             )
 
     with tab3:
-        st.markdown("### 📈 Data Explorer")
-        st.write("Historical exploratory data analysis charts.")
+        st.markdown("### 📈 Statistical Data Explorer (`n = 7,032`)")
+        st.write(
+            "Non-parametric and categorical association tests evaluated across usable IBM Telco records."
+        )
+        stats_df = _cached_exploratory_stats(DATA_PATH)
+        st.dataframe(stats_df, use_container_width=True, hide_index=True)
 
         plots_dir = os.path.join(BASE_DIR, "plots")
         plot_files = [

@@ -3,8 +3,8 @@
 ![CI Pipeline](https://github.com/GaneshArwan/customer_churn_prediction/actions/workflows/ci.yml/badge.svg)
 ![Python](https://img.shields.io/badge/Python-3.10%2B-3776AB?logo=python&logoColor=white)
 ![scikit-learn](https://img.shields.io/badge/scikit--learn-1.2%2B-F7931E?logo=scikit-learn&logoColor=white)
-![Coverage](https://img.shields.io/badge/Coverage-66%25-brightgreen)
-![Tests](https://img.shields.io/badge/Tests-61%20passed-brightgreen)
+![Coverage](https://img.shields.io/badge/Coverage-71%25-brightgreen)
+![Tests](https://img.shields.io/badge/Tests-65%20passed-brightgreen)
 [![Open in Streamlit](https://static.streamlit.io/badges/streamlit_badge_black_white.svg)](https://telco-churn-prediction-ganesh.streamlit.app/)
 [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/GaneshArwan/customer_churn_prediction/blob/main/notebooks/churn_prediction_walkthrough.ipynb)
 ![License](https://img.shields.io/badge/License-MIT-green)
@@ -28,7 +28,7 @@ Subscription telecom teams pay far more to acquire a subscriber than to keep one
 
 - **Cross-Validation Stability (5-Fold Stratified on Training Split):** Balanced Logistic Regression achieves `0.847 ± 0.013` ROC-AUC and `0.800 ± 0.032` churn recall, compared to `0.829 ± 0.010` ROC-AUC and `0.500 ± 0.023` recall for the Random Forest baseline.
 - **Retention Campaign Economics ($780 LTV, $50 Outreach Cost):** On `1,407` evaluated accounts, Balanced Logistic Regression identifies `296` true churners (`300` false positives) versus `177` (`106` false positives) for Random Forest. Net profit increases by **+$12,196** at a 30% save rate (breakeven save rate: `12.9%`) and **+$30,760** at a 50% save rate.
-- **Calibration Caveat:** Class reweighting shifts mean predicted probability upward (`0.416` vs. `0.266` prevalence), raising Brier score (`0.173` vs. `0.143` for MLP). Fit Platt scaling or isotonic calibration on a validation fold before thresholding expected-value spend.
+- **Calibration Caveat:** Class reweighting shifts mean predicted probability upward (`0.416` vs. `0.266` prevalence), raising Brier score (`0.173` vs. `0.143` for MLP). In `src/train_model.py` and `app.py`, 5-fold out-of-fold Platt sigmoid scaling reduces Balanced LR Brier score to **`0.141`** (`0.1408`) with mean predicted probability **`0.267`**, enabling direct expected-value retention decisioning.
 
 ## Run
 
@@ -63,21 +63,21 @@ Open [notebooks/churn_prediction_walkthrough.ipynb](notebooks/churn_prediction_w
 ```bash
 pytest --cov=src --cov=app --cov-report=term-missing -v
 ```
-**62 tests** pass at **66%** total coverage (`40%` minimum gate). GitHub Actions runs a single cached workflow (`.github/workflows/ci.yml`) restricted to code/dependency path changes (`pytest`, `bandit -r src/ app.py`, `pip-audit -r requirements.txt`).
+**65 tests** pass at **71%** total coverage (`40%` minimum gate). GitHub Actions runs a single cached workflow (`.github/workflows/ci.yml`) restricted to code/dependency path changes (`pytest`, `bandit -r src/ app.py`, `pip-audit -r requirements.txt`).
 
 | Module | Coverage |
 |---|---|
-| `src/inference.py` | 98% |
 | `src/schemas.py` | 100% |
 | `src/eda.py` | 97% |
 | `src/evaluate.py` | 97% |
+| `src/inference.py` | 96% |
 | `src/train_model.py` | 96% |
 | `src/fetch_data.py` | 92% |
-| `app.py` | 78% |
+| `app.py` | 86% |
 | `src/data_preprocessing.py` | 80% |
 | `src/generate_report.py` | 47% |
 | `src/experiment.py` | 0% |
-| **Total** | **66%** |
+| **Total** | **71%** |
 
 ## Repository Layout
 - `app.py` — Streamlit dashboard with Pydantic validation, HTML escaping, and startup artifact bootstrap
