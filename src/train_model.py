@@ -4,7 +4,7 @@ import joblib
 from sklearn.linear_model import LogisticRegression
 
 from data_preprocessing import load_and_preprocess_data
-from inference import save_model_json
+from inference import fit_platt_calibrator, save_model_json
 
 
 def train_model(X_train, y_train):
@@ -24,12 +24,19 @@ def main():
     X_train, X_test, y_train, y_test = load_and_preprocess_data(data_path)
 
     model = train_model(X_train, y_train)
+    platt_params = fit_platt_calibrator(X_train, y_train)
+    feature_means = X_train.mean().to_numpy(dtype=float).tolist()
 
-    # Save pickle artifact for backwards compatibility and JSON weights for safe runtime loading
+    # Save pickle artifact for backwards compatibility and JSON weights + calibration for runtime
     model_path = os.path.join(models_dir, "rf_model.pkl")
     json_path = os.path.join(models_dir, "lr_model.json")
     joblib.dump(model, model_path)
-    save_model_json(model, json_path)
+    save_model_json(
+        model,
+        json_path,
+        platt_params=platt_params,
+        feature_means=feature_means,
+    )
 
     print(f"Model saved to {model_path} and {json_path}")
 
