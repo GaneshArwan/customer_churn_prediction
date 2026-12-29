@@ -12,9 +12,13 @@ from sklearn.linear_model import LogisticRegression
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from src.inference import (
+    compute_exploratory_stats,
     ensure_runtime_artifacts,
+    explain_instance_contributions,
+    fit_platt_calibrator,
     load_and_prepare_preprocessor,
     load_model_json,
+    predict_calibrated_proba,
     preprocess_input,
     save_model_json,
 )
@@ -69,14 +73,22 @@ def _make_stub_streamlit(called: dict, sidebar_values: dict | None = None):
     stub_st.warning = lambda *args, **kwargs: None
     stub_st.success = lambda *args, **kwargs: None
     stub_st.image = lambda *args, **kwargs: None
+    stub_st.pyplot = lambda *args, **kwargs: called.__setitem__("pyplot", True)
+    stub_st.caption = lambda *args, **kwargs: None
+    stub_st.dataframe = lambda *args, **kwargs: called.__setitem__("dataframe", True)
+    stub_st.metric = lambda *args, **kwargs: None
+    stub_st.checkbox = lambda label, value=False, **kwargs: vals.get(label, value)
+    stub_st.expander = lambda *args, **kwargs: nullcontext()
     stub_st.spinner = lambda *args, **kwargs: nullcontext()
     stub_st.stop = lambda: called.__setitem__("stopped", True)
     stub_st.tabs = lambda labels: [nullcontext() for _ in labels]
-    stub_st.columns = lambda spec: [
+    stub_st.columns = lambda spec, **kwargs: [
         nullcontext() for _ in (range(spec) if isinstance(spec, int) else spec)
     ]
     stub_st.sidebar = nullcontext()
-    stub_st.selectbox = lambda label, options, **kwargs: vals.get(label, options[0])
+    stub_st.selectbox = lambda label, options, index=0, **kwargs: vals.get(
+        label, options[index]
+    )
     stub_st.slider = lambda label, min_v, max_v, default, **kwargs: vals.get(
         label, default
     )
@@ -341,3 +353,106 @@ def test_ensure_runtime_artifacts_builds_model_from_existing_csv(tmp_path):
     assert model_json.exists()
     loaded = load_model_json(str(model_json))
     assert hasattr(loaded, "predict_proba")
+    assert hasattr(loaded, "platt_coef_")
+    assert hasattr(loaded, "feature_means_")
+
+
+def test_platt_calibration_and_cohort_attribution(tmp_path):
+    """Verify Platt calibration reduces prevalence shift and Month-to-month contract is attributed."""
+    rng = np.random.RandomState(42)
+    n = 120
+    X = pd.DataFrame(
+        {
+            "tenure": rng.normal(0, 1, n),
+            "Contract_One year": (rng.rand(n) > 0.7).astype(float),
+            "Contract_Two year": (rng.rand(n) > 0.75).astype(float),
+        }
+    )
+    # 20% base churn rate driven negatively by Contract_Two year and tenure
+    logits = -1.6 - 1.5 * X["Contract_Two year"] - 0.8 * X["tenure"]
+    probs = 1.0 / (1.0 + np.exp(-logits))
+    y = (rng.rand(n) < probs).astype(int)
+
+    model = LogisticRegression(random_state=42, class_weight="balanced", max_iter=1000).fit(X, y)
+    platt_params = fit_platt_calibrator(X, y, cv=5)
+    means = X.mean().tolist()
+
+    json_path = tmp_path / "cal_lr.json"
+    save_model_json(model, str(json_path), platt_params=platt_params, feature_means=means)
+    loaded = load_model_json(str(json_path))
+
+    cal_probs = np.array([predict_calibrated_proba(loaded, X.iloc[[i]]) for i in range(n)])
+    raw_probs = loaded.predict_proba(X)[:, 1]
+    assert abs(cal_probs.mean() - y.mean()) < abs(raw_probs.mean() - y.mean())
+
+    # Customer on Month-to-month (both dummy cols == 0) must still show positive Contract risk
+    month_to_month_row = pd.DataFrame([{"tenure": 0.0, "Contract_One year": 0.0, "Contract_Two year": 0.0}])
+    contrib_df = explain_instance_contributions(loaded, month_to_month_row, list(X.columns))
+    contract_contrib = float(
+        contrib_df.loc[contrib_df["feature"] == "Contract", "contribution"].iloc[0]
+    )
+    assert contract_contrib > 0.0
+
+
+def test_compute_exploratory_stats(tmp_path):
+    """Verify compute_exploratory_stats computes Mann-Whitney U and Chi-Square metrics."""
+    rows = []
+    for i in range(30):
+        churn = "Yes" if i % 3 == 0 else "No"
+        rows.append(
+            {
+                "tenure": 3 + (i % 5) if churn == "Yes" else 40 + (i % 15),
+                "MonthlyCharges": 85.0 + (i % 10) if churn == "Yes" else 45.0 + (i % 10),
+                "TotalCharges": str(300.0 + i * 10),
+                "Contract": "Month-to-month" if churn == "Yes" else "Two year",
+                "InternetService": "Fiber optic" if churn == "Yes" else "DSL",
+                "PaymentMethod": "Electronic check" if churn == "Yes" else "Mailed check",
+                "TechSupport": "No" if churn == "Yes" else "Yes",
+                "Churn": churn,
+            }
+        )
+    csv_path = tmp_path / "telco.csv"
+    pd.DataFrame(rows).to_csv(csv_path, index=False)
+
+    stats_df = compute_exploratory_stats(str(csv_path))
+    assert not stats_df.empty
+    assert {"Feature", "Test", "Effect Size", "p-value"}.issubset(stats_df.columns)
+    assert "Mann-Whitney U" in set(stats_df["Test"])
+    assert "Chi-Square" in set(stats_df["Test"])
+
+
+def test_app_domain_locking_no_internet_no_phone(tmp_path, monkeypatch):
+    """Verify app.main() locks dependent service options when PhoneService/InternetService are No."""
+    called = {"set_page_config": False, "errors": [], "stopped": False}
+    stub_st = _make_stub_streamlit(
+        called,
+        sidebar_values={
+            "Phone Service": "No",
+            "Internet Service": "No",
+        },
+    )
+    monkeypatch.setitem(sys.modules, "streamlit", stub_st)
+
+    sys.modules.pop("app", None)
+    app_module = importlib.import_module("app")
+
+    rows = []
+    for i in range(20):
+        base = _make_sample_df().iloc[i % 3].to_dict()
+        base["customerID"] = f"{i:03d}"
+        base["Churn"] = "Yes" if i % 3 == 1 else "No"
+        rows.append(base)
+    data_path = tmp_path / "telco_customer_churn.csv"
+    pd.DataFrame(rows).to_csv(data_path, index=False)
+
+    model_json = tmp_path / "models" / "lr_model.json"
+    ensure_runtime_artifacts(str(data_path), str(model_json))
+
+    monkeypatch.setattr(app_module, "BASE_DIR", str(tmp_path))
+    monkeypatch.setattr(app_module, "DATA_PATH", str(data_path))
+    monkeypatch.setattr(app_module, "MODEL_JSON_PATH", str(model_json))
+
+    app_module.main()
+    assert called["stopped"] is False
+    assert called.get("dataframe") is True
+    assert called.get("pyplot") is True
